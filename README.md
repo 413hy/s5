@@ -53,5 +53,5 @@ wget https://raw.githubusercontent.com/413hy/s5/main/s5/s5hydra.py
 wget https://raw.githubusercontent.com/413hy/s5/main/s5/combo.txt
 touch socks5_list.txt
 
-python s5hydra.txt
+python s5hydra.py
 ```
