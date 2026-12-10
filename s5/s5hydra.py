@@ -27,23 +27,59 @@ SUCCESS_COUNT = 0
 START_TIME = time.time()
 
 def load_resources():
-    """仅加载 IP 列表，字典交由 Hydra 直接读取"""
+    """加载 IP 列表，字典交由 Hydra 直接读取。
+
+    自动识别多种格式（你给的 8 行样本就是第 5 种）：
+      8列 FOFA: IP|端口|国家|区域|城市|ASN|组织|主机名
+      6列 FOFA: 国家|区域|城市|ASN|组织|IP:端口
+      4/5列:    IP|端口|国家|[区域]|城市（无 ASN，成功后在线补）
+      2列:      IP|端口
+      1列:      IP:端口   <- 你现在的 socks5_list.txt 就是这种
+    原代码只认 len(parts) >= 2 的 '|' 格式，IP:端口这种行会被直接跳过，
+    载入 0 个 IP；文件里没有国家/城市/ASN 时先留 "未知"，成功后在线补。
+    """
     ips = []
     try:
         with open('socks5_list.txt', 'r', encoding='utf-8') as f:
             for line in f:
-                parts = [p.strip() for p in line.split('|')]
-                if len(parts) >= 2:
-                    ip_match = re.search(r'(\d{1,3}(?:\.\d{1,3}){3})', parts[0])
-                    port_match = re.search(r'(\d+)', parts[1])
-                    if ip_match and port_match:
-                        ips.append({
-                            "ip": ip_match.group(1),
-                            "port": port_match.group(1),
-                            "country": parts[2] if len(parts) > 2 else "未知",
-                            "city": parts[3] if len(parts) > 3 else "未知",
-                            "asn": parts[4] if len(parts) > 4 else "未知"
-                        })
+                stripped = line.strip()
+                if not stripped or 'IP地址' in stripped or '---' in stripped:
+                    continue
+                parts = [x.strip() for x in stripped.split('|')]
+                ip = port = None
+                country = city = asn = "未知"
+                if len(parts) >= 7:
+                    # FOFA 8 列：parts[3]=区域, parts[4]=城市, parts[5]=ASN
+                    ip, port = parts[0], parts[1]
+                    country = parts[2] or "未知"
+                    city = (parts[4] or parts[3]) or "未知"
+                    asn = parts[5] or "未知"
+                elif len(parts) == 6 and ':' in parts[-1]:
+                    # FOFA 6 列：国家|区域|城市|ASN|组织|IP:端口
+                    host, pp = parts[-1].rsplit(':', 1)
+                    ip, port = host.strip(), pp.strip()
+                    country = parts[0] or "未知"
+                    city = (parts[2] or parts[1]) or "未知"
+                    asn = parts[3] or "未知"
+                elif len(parts) >= 4:
+                    ip, port = parts[0], parts[1]
+                    country = parts[2] or "未知"
+                    city = (parts[4] if len(parts) >= 5 and parts[4] else parts[3]) or "未知"
+                elif len(parts) >= 2:
+                    ip, port = parts[0], parts[1]
+                elif ':' in stripped:
+                    ip, port = stripped.rsplit(':', 1)
+                if not ip or not port:
+                    continue
+                ip_match = re.search(r'(\d{1,3}(?:\.\d{1,3}){3})', ip)
+                port_match = re.search(r'(\d+)', port)
+                if not ip_match or not port_match:
+                    continue
+                ip, port = ip_match.group(1), port_match.group(1)
+                if asn != "未知" and asn.isdigit():
+                    asn = f"AS{asn}"
+                ips.append({"ip": ip, "port": port,
+                            "country": country, "city": city, "asn": asn})
         return ips
     except FileNotFoundError:
         print("❌ 找不到文件: socks5_list.txt")
@@ -97,18 +133,21 @@ async def verify_and_speedtest(ip, port, user, pwd):
     return False, 0, proxy_url
 
 async def get_ip_type(ip):
-    """调用免鉴权 API 检测 IP 的宽带类型"""
-    # 请求 hosting(机房), mobile(蜂窝数据), proxy(代理黑名单), isp(真实运营商) 等字段
-    url = f"http://ip-api.com/json/{ip}?fields=status,mobile,proxy,hosting,isp"
+    """调用免鉴权 API 检测 IP 的宽带类型，同时返回国家/城市/ASN。
+
+    返回 (ip_type, isp, country, city, asn)；失败时后三项为 "未知"。
+    ip-api.com 的 as 字段形如 "AS15169 Google LLC"，直接可用。
+    只在节点真正可用时调用一次，失败节点不查，避免免费版 45次/分钟限流。
+    """
+    url = (f"http://ip-api.com/json/{ip}"
+           "?fields=status,mobile,proxy,hosting,isp,org,as,country,city")
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(url, timeout=8) as resp:
                 if resp.status == 200:
                     data = await resp.json()
                     if data.get("status") == "success":
-                        isp = data.get("isp", "未知ISP")
-                        
-                        # 按权重判定类型
+                        isp = data.get("isp") or data.get("org") or "未知ISP"
                         if data.get("hosting"):
                             ip_type = "🖥️ 机房/数据中心 (Datacenter)"
                         elif data.get("mobile"):
@@ -117,11 +156,13 @@ async def get_ip_type(ip):
                             ip_type = "🛡️ 代理/VPN节点 (Proxy)"
                         else:
                             ip_type = "🏠 家庭/企业宽带 (Residential)"
-                            
-                        return ip_type, isp
+                        return (ip_type, isp,
+                                data.get("country") or "未知",
+                                data.get("city") or "未知",
+                                data.get("as") or "未知")
     except Exception:
         pass
-    return "❓ 未知类型", "未知ISP"
+    return "❓ 未知类型", "未知ISP", "未知", "未知", "未知"
 
 async def run_hydra(ip_info):
     """调用本地 Hydra 进行账密组合爆破"""
@@ -177,7 +218,15 @@ async def process_ip(ip_info, current_idx, total_ips):
             # === 新增：获取IP类型与ISP信息 ===
             sys.stdout.write(f"\r[指纹识别] 正在检测 {ip_info['ip']} 的宽带类型...   ")
             sys.stdout.flush()
-            ip_type, real_isp = await get_ip_type(ip_info['ip'])
+            ip_type, real_isp, geo_country, geo_city, geo_asn = await get_ip_type(ip_info['ip'])
+            # 文件里没有 / 是"未知"的字段，用在线查询补上；文件里已有的优先保留
+            if ip_info.get("country") in (None, "", "未知") and geo_country != "未知":
+                ip_info["country"] = geo_country
+            if ip_info.get("city") in (None, "", "未知") and geo_city != "未知":
+                ip_info["city"] = geo_city
+            if ip_info.get("asn") in (None, "", "未知") and geo_asn != "未知":
+                ip_info["asn"] = geo_asn
+            print(f"🌍 归属地: {ip_info['country']} {ip_info['city']} | ASN: {ip_info['asn']}")
             
             SUCCESS_COUNT += 1
             print(f"\n✅ 节点完全可用! {p_url} [{latency:.1f}ms] | {ip_type}")
